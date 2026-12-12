@@ -1,35 +1,16 @@
-#include <stdbool.h>
+#pragma once
+
 #include "sdkconfig.h"
+#include "water_level.h"
 
 #define CLOSURE_PIN_1 CONFIG_CLOSURE_PIN_1
 #define CLOSURE_PIN_2 CONFIG_CLOSURE_PIN_2
-#define POTENTIOMETER_PIN_1 CONFIG_POTENTIOMETER_PIN_1
-#define SLEEP_WAKEUP_TIMER CONFIG_ESP_SLEEP_WAKEUP_TIMER
+#define CONTACT_SAMPLE_MS 50
 
-#define ADC_UNIT ADC_UNIT_1           // Используем ADC1
-#define ADC_CHANNEL_POT ADC_CHANNEL_2 // Соответствует GPIO2 для ADC1
+void init_closure_pins(void);
+bool lower_contact_closed(void);
+bool upper_contact_closed(void);
+water_level_t sample_water_level(alarm_contacts_t mode);
 
-/**
- * @brief Initialize the closure pins.
- */
-void init_clouser_pins(void);
-
-/**
- * @brief Initialize the potentiometer ADC channel.
- */
 void init_potentiometer(void);
-
-/**
- * @brief Read the state of closure pin 1.
- */
-int get_clouser_pin1(void);
-
-/**
- * @brief Read the state of closure pin 2.
- */
-int get_clouser_pin2(void);
-
-/**
- * @brief Read the raw value from the potentiometer.
- */
 int get_potentiometer(void);

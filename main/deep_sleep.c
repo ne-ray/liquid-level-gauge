@@ -13,7 +13,7 @@ void config_next_wakeup_level_gauge(void)
     // init_pin1();
 
     // Если контакт замкнут - будем просыпаться по таймауту, иначе будем ожидать замыкания
-    if (get_clouser_pin1() == 0)
+    if (!lower_contact_closed())
     {
         // gpio_pullup_en(CLOSURE_PIN_1);    // Включить подтяжку вверх для режима глубокого сна
         // gpio_pulldown_dis(CLOSURE_PIN_1); // Отключить подтяжку вниз

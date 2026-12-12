@@ -22,14 +22,22 @@ menu "Liquid level gauge Configuration"
         default 10000
 
     config CLOSURE_PIN_1
-        int "Contact number 1 for check closure"
-        range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+        int "Lower water level contact GPIO"
+        range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
         default 0
 
     config CLOSURE_PIN_2
-        int "Contact number 2 for check closure"
-        range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+        int "Upper water level contact GPIO"
+        range ENV_GPIO_RANGE_MIN ENV_GPIO_IN_RANGE_MAX
         default 1
+
+    config CONTACT_DEBOUNCE_MS
+        int "Time a contact must stay stable (ms)"
+        range 50 10000
+        default 200
+        help
+            Each input is sampled every 50 ms and filtered independently.
+            Increase this interval if waves cause frequent transitions.
 
     config POTENTIOMETER_PIN_1
         int "Contact number 1 for meter potentiometer"

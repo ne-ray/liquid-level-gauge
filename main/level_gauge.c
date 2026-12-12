@@ -1,33 +1,60 @@
-#include <stdio.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include "level_gauge.h"
 #include "driver/gpio.h"
 #include "esp_adc/adc_oneshot.h"
-#include "esp_log.h"
-#include "sdkconfig.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
-/* Use project configuration menu (idf.py menuconfig) to choose the GPIO to blink,
-   or you can edit the following line and set a number here.
-*/
-#define CLOSURE_PIN_1 CONFIG_CLOSURE_PIN_1
-#define CLOSURE_PIN_2 CONFIG_CLOSURE_PIN_2
-#define POTENTIOMETER_PIN_1 CONFIG_POTENTIOMETER_PIN_1
-#define SLEEP_WAKEUP_TIMER CONFIG_ESP_SLEEP_WAKEUP_TIMER
+#define ADC_UNIT ADC_UNIT_1
+#define ADC_CHANNEL_POT ADC_CHANNEL_2
 
-#define ADC_UNIT ADC_UNIT_1           // Используем ADC1
-#define ADC_CHANNEL_POT ADC_CHANNEL_2 // Соответствует GPIO2 для ADC1
+_Static_assert(CLOSURE_PIN_1 != CLOSURE_PIN_2, "Use a separate GPIO for each water level");
 
 static adc_oneshot_unit_handle_t adc1_handle;
+static contact_filter_t lower, upper;
 
-void init_clouser_pins(void)
+bool lower_contact_closed(void)
 {
-    gpio_reset_pin(CLOSURE_PIN_1);
-    gpio_set_direction(CLOSURE_PIN_1, GPIO_MODE_INPUT);
-    gpio_set_pull_mode(CLOSURE_PIN_1, GPIO_PULLUP_ONLY); // Включить внутреннюю подтяжку вверх для нормальной работы
+    return gpio_get_level(CLOSURE_PIN_1) == 0;
+}
 
-    gpio_reset_pin(CLOSURE_PIN_2);
-    gpio_set_direction(CLOSURE_PIN_2, GPIO_MODE_INPUT);
-    gpio_set_pull_mode(CLOSURE_PIN_2, GPIO_PULLUP_ONLY); // Включить внутреннюю подтяжку вверх
+bool upper_contact_closed(void)
+{
+    return gpio_get_level(CLOSURE_PIN_2) == 0;
+}
+
+water_level_t sample_water_level(alarm_contacts_t mode)
+{
+    uint32_t now_ms = esp_timer_get_time() / 1000;
+    contact_sample(&lower, lower_contact_closed(), now_ms, CONFIG_CONTACT_DEBOUNCE_MS);
+    contact_sample(&upper, upper_contact_closed(), now_ms, CONFIG_CONTACT_DEBOUNCE_MS);
+    if (!lower.ready || !upper.ready) {
+        return WATER_FAULT;
+    }
+    return water_level(lower.closed, upper.closed, mode);
+}
+
+void init_closure_pins(void)
+{
+    const gpio_config_t inputs = {
+        .pin_bit_mask = (1ULL << CLOSURE_PIN_1) | (1ULL << CLOSURE_PIN_2),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&inputs));
+
+    // Prime the filters before announcing the endpoint. A noisy input must
+    // not block startup indefinitely.
+    int64_t deadline = esp_timer_get_time() + (CONFIG_CONTACT_DEBOUNCE_MS + 500) * 1000;
+    while (esp_timer_get_time() < deadline) {
+        sample_water_level(ALARM_CLOSED_OPEN);
+        if (lower.ready && upper.ready) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(CONTACT_SAMPLE_MS));
+    }
 }
 
 void init_potentiometer(void)
@@ -46,20 +73,6 @@ void init_potentiometer(void)
     };
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL_POT, &config));
     // ESP_LOGI(TAG, "Канал АЦП (GPIO%d) сконфигурирован.", POTENTIOMETER_PIN_1);
-}
-
-int get_clouser_pin1(void)
-{
-    // 3. Чтение состояния входного контакта
-    // 1 - замкнут, 0 - не замкнут
-    return !gpio_get_level(CLOSURE_PIN_1);
-}
-
-int get_clouser_pin2(void)
-{
-    // 3. Чтение состояния входного контакта
-    // 1 - замкнут, 0 - не замкнут
-    return !gpio_get_level(CLOSURE_PIN_2);
 }
 
 int get_potentiometer(void)
