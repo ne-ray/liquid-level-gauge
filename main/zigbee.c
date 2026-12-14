@@ -5,15 +5,20 @@
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_timer.h"
-#include "esp_zigbee_core.h"
+#include "esp_zigbee.h"
+#include "ezbee/platform/radio.h"
+#include "ezbee/zcl/cluster/basic_desc.h"
+#include "ezbee/zcl/cluster/custom.h"
+#include "ezbee/zcl/cluster/identify_desc.h"
+#include "ezbee/zcl/cluster/power_config_desc.h"
+#include "ezbee/zcl/cluster/power_config.h"
+#include "ezbee/zha.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "level_gauge.h"
-#include "nvs.h"
-#include "zcl/esp_zigbee_zcl_power_config.h"
-#include "zcl_utility.h"
+#include "nvs_flash.h"
 
-#ifndef ZB_ED_ROLE
+#if !CONFIG_ZB_ZED
 #error Select Zigbee End Device in menuconfig
 #endif
 
@@ -23,7 +28,9 @@
 #define ATTR_ALARM_CONTACTS 0x0001
 #define ATTR_BATTERY_MV 0x0002
 #define BATTERY_INTERVAL_MS (CONFIG_BATTERY_SAMPLE_INTERVAL_S * 1000U)
-#define SERVER ESP_ZB_ZCL_CLUSTER_SERVER_ROLE
+#define SERVER EZB_ZCL_CLUSTER_SERVER
+#define ZIGBEE_STORAGE "zb_storage"
+#define MIGRATION_KEY "zb_migrated"
 #define MODE_KEY "alarm_contacts"
 #define RETRY_MS 5000
 #define BOOT_GPIO CONFIG_BUTTON_ZIGBEE_CONNECT_PIN
@@ -53,6 +60,14 @@ static uint8_t level;
 static uint16_t battery_mv;
 static uint8_t battery_decivolts;
 static boot_button_t boot_button;
+static esp_timer_handle_t sample_timer;
+static uint32_t last_contact_sample_ms;
+static uint32_t last_battery_sample_ms;
+static ezb_bdb_comm_mode_mask_t retry_mode;
+static uint32_t retry_since_ms;
+static bool retry_pending;
+static bool mode_write_pending;
+static uint8_t requested_mode;
 static bool network_ready;
 static bool join_led_active;
 static uint32_t join_led_since_ms;
@@ -91,6 +106,7 @@ static void init_user_interface(void)
 
 static void mark_network_ready(void)
 {
+    retry_pending = false;
     if (!network_ready) {
         join_led_since_ms = millis();
         join_led_active = true;
@@ -125,12 +141,53 @@ static void load_settings(void)
     }
 }
 
-static int check_attribute(uint16_t attr_id, uint8_t endpoint, uint8_t *value)
+static void init_zigbee_storage(void)
 {
-    if (attr_id == ATTR_ALARM_CONTACTS && (!value || !valid_mode(*value))) {
-        return ESP_FAIL;
+    ESP_ERROR_CHECK(nvs_flash_init_partition(ZIGBEE_STORAGE));
+
+    uint8_t migrated;
+    esp_err_t err = nvs_get_u8(settings, MIGRATION_KEY, &migrated);
+    if (err == ESP_OK) {
+        return;
     }
-    return ESP_OK;
+    if (err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_ERROR_CHECK(err);
+    }
+
+    const esp_zigbee_nvram_mig_config_t config = {
+        .source_partition_name = "zb_legacy",
+        .destination_partition_name = ZIGBEE_STORAGE,
+    };
+    err = esp_zigbee_nvram_migrate(&config);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "Migrated legacy Zigbee storage");
+    } else {
+        ESP_LOGW(TAG, "Legacy Zigbee network unavailable: %s", esp_err_to_name(err));
+    }
+
+    // Keep the marker outside Zigbee storage so a BOOT reset cannot restore the old pairing.
+    ESP_ERROR_CHECK(nvs_set_u8(settings, MIGRATION_KEY, 1));
+    ESP_ERROR_CHECK(nvs_commit(settings));
+}
+
+static ezb_zcl_status_t check_attribute(uint16_t attr_id, uint8_t endpoint, void *value)
+{
+    if (endpoint == SENSOR_ENDPOINT && attr_id == ATTR_ALARM_CONTACTS &&
+        (!value || !valid_mode(*(const uint8_t *)value))) {
+        return EZB_ZCL_STATUS_INVALID_VALUE;
+    }
+    return EZB_ZCL_STATUS_SUCCESS;
+}
+
+static bool update_attribute(uint16_t cluster, uint16_t attr, void *value)
+{
+    ezb_zcl_status_t status = ezb_zcl_set_attr_value(SENSOR_ENDPOINT, cluster, SERVER, attr,
+                                                     EZB_ZCL_STD_MANUF_CODE, value, false);
+    if (status != EZB_ZCL_STATUS_SUCCESS) {
+        ESP_LOGE(TAG, "Failed to update Zigbee attribute 0x%04x/0x%04x: 0x%x", cluster, attr, status);
+        return false;
+    }
+    return true;
 }
 
 // Called after the ZCL write has completed. Water level changes never go to flash.
@@ -149,26 +206,18 @@ static void apply_contact_mode(uint8_t requested)
         ESP_LOGI(TAG, "Saved alarm contact mode %u", mode);
     } else {
         ESP_LOGE(TAG, "Cannot apply contact mode %u: %s", requested, esp_err_to_name(err));
-        esp_zb_zcl_set_attribute_val(SENSOR_ENDPOINT, GAUGE_CLUSTER, SERVER,
-                                     ATTR_ALARM_CONTACTS, &mode, false);
+        update_attribute(GAUGE_CLUSTER, ATTR_ALARM_CONTACTS, &mode);
+        mode_write_pending = false;
     }
 }
 
-static void on_attribute_write(uint8_t endpoint, uint16_t attr_id, uint8_t *value, uint16_t manuf_code)
+static void on_attribute_write(uint8_t endpoint, uint16_t attr_id, void *value, uint16_t manuf_code)
 {
-    if (endpoint == SENSOR_ENDPOINT && attr_id == ATTR_ALARM_CONTACTS && value && valid_mode(*value)) {
-        esp_zb_scheduler_alarm(apply_contact_mode, *value, 1);
+    if (endpoint == SENSOR_ENDPOINT && attr_id == ATTR_ALARM_CONTACTS &&
+        manuf_code == EZB_ZCL_STD_MANUF_CODE && value && valid_mode(*(const uint8_t *)value)) {
+        requested_mode = *(const uint8_t *)value;
+        mode_write_pending = true;
     }
-}
-
-static bool update_attribute(uint16_t cluster, uint16_t attr, void *value)
-{
-    esp_zb_zcl_status_t status = esp_zb_zcl_set_attribute_val(SENSOR_ENDPOINT, cluster, SERVER, attr, value, false);
-    if (status != ESP_ZB_ZCL_STATUS_SUCCESS) {
-        ESP_LOGE(TAG, "Failed to update Zigbee attribute 0x%04x/0x%04x: 0x%x", cluster, attr, status);
-        return false;
-    }
-    return true;
 }
 
 static void refresh_contacts(void)
@@ -178,12 +227,6 @@ static void refresh_contacts(void)
         level = next;
         ESP_LOGI(TAG, "Water level: %s", level_names[level]);
     }
-}
-
-static void sample_contacts(uint8_t unused)
-{
-    refresh_contacts();
-    esp_zb_scheduler_alarm(sample_contacts, 0, CONTACT_SAMPLE_MS);
 }
 
 static void log_battery(void)
@@ -204,52 +247,46 @@ static void refresh_battery(void)
         log_battery();
     }
     if (decivolts != battery_decivolts &&
-        update_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &decivolts)) {
+        update_attribute(EZB_ZCL_CLUSTER_ID_POWER_CONFIG, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &decivolts)) {
         battery_decivolts = decivolts;
     }
 }
 
-static void sample_battery(uint8_t unused)
-{
-    refresh_battery();
-    esp_zb_scheduler_alarm(sample_battery, 0, BATTERY_INTERVAL_MS);
-}
-
 static void report_attribute(uint16_t cluster, uint16_t attr)
 {
-    esp_zb_zcl_report_attr_cmd_t report = {
-        .zcl_basic_cmd.src_endpoint = SENSOR_ENDPOINT,
-        .address_mode = ESP_ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT,
-        .clusterID = cluster,
-        .attributeID = attr,
-        .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
+    const ezb_zcl_report_attr_cmd_t report = {
+        .cmd_ctrl = {
+            .src_ep = SENSOR_ENDPOINT,
+            .dst_addr.addr_mode = EZB_ADDR_MODE_NONE,
+            .cluster_id = cluster,
+            .fc.direction = EZB_ZCL_CMD_DIRECTION_TO_CLI,
+        },
+        .payload.attr_id = attr,
     };
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_zb_zcl_report_attr_cmd_req(&report));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_zigbee_err_to_esp(ezb_zcl_report_attr_cmd_req(&report)));
 }
 
 static void report_after_rejoin(void)
 {
     report_attribute(GAUGE_CLUSTER, ATTR_WATER_LEVEL);
     report_attribute(GAUGE_CLUSTER, ATTR_BATTERY_MV);
-    report_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID);
+    report_attribute(EZB_ZCL_CLUSTER_ID_POWER_CONFIG, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID);
 }
 
 // All Zigbee and sensor operations remain on the existing Zigbee task.
 // A manual report does not restart or duplicate either periodic sample alarm.
-static void sample_user_interface(uint8_t unused)
+static void sample_user_interface(uint32_t now)
 {
-    uint32_t now = millis();
     boot_action_t action = boot_button_sample(&boot_button, gpio_get_level(BOOT_GPIO) == 0, now);
     if (action == BOOT_RESET_ZIGBEE) {
         ESP_LOGI(TAG, "BOOT: resetting Zigbee network");
         led_set(false);
         // Clears only zb_storage and restarts. The water_gauge NVS settings stay intact.
         // The button is already released and debounced, so GPIO9 is high at reboot.
-        esp_zb_factory_reset();
-        return;
+        esp_zigbee_factory_reset();
     }
 
-    bool joined = network_ready && esp_zb_bdb_dev_joined();
+    bool joined = network_ready && ezb_bdb_dev_joined();
     if (action == BOOT_REPORT) {
         if (joined) {
             ESP_LOGI(TAG, "BOOT: sending fresh water level and battery voltage");
@@ -272,159 +309,201 @@ static void sample_user_interface(uint8_t unused)
     } else {
         led_set(join_led_active);
     }
-    esp_zb_scheduler_alarm(sample_user_interface, 0, UI_SAMPLE_MS);
 }
 
-static void commission(uint8_t action)
+static void schedule_commission_retry(ezb_bdb_comm_mode_mask_t action)
 {
-    esp_err_t err = esp_zb_bdb_start_top_level_commissioning(action);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Commissioning failed: %s, retrying", esp_err_to_name(err));
-        esp_zb_scheduler_alarm(commission, action, RETRY_MS);
+    retry_mode = action;
+    retry_since_ms = millis();
+    retry_pending = true;
+}
+
+static void commission(ezb_bdb_comm_mode_mask_t action)
+{
+    retry_pending = false;
+    ezb_err_t err = ezb_bdb_start_top_level_commissioning(action);
+    if (err != EZB_ERR_NONE) {
+        ESP_LOGW(TAG, "Commissioning failed: 0x%x, retrying", (unsigned)err);
+        schedule_commission_retry(action);
     }
 }
 
-void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
+static void sample_device(void *unused)
 {
-    esp_zb_app_signal_type_t type = *signal->p_app_signal;
-    esp_err_t err = signal->esp_err_status;
+    uint32_t now = millis();
+    if (mode_write_pending) {
+        mode_write_pending = false;
+        apply_contact_mode(requested_mode);
+    }
+    if (now - last_contact_sample_ms >= CONTACT_SAMPLE_MS) {
+        last_contact_sample_ms = now;
+        refresh_contacts();
+    }
+    if (now - last_battery_sample_ms >= BATTERY_INTERVAL_MS) {
+        last_battery_sample_ms = now;
+        refresh_battery();
+    }
+    if (retry_pending && now - retry_since_ms >= RETRY_MS) {
+        commission(retry_mode);
+    }
+    sample_user_interface(now);
+
+    // Rearm only after the Zigbee task processes the sample, keeping at most one queued.
+    ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
+}
+
+static void queue_sample(void *unused)
+{
+    if (esp_zigbee_task_queue_post(sample_device, NULL) != ESP_OK) {
+        ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
+    }
+}
+
+static bool zigbee_signal_handler(const ezb_app_signal_t *signal)
+{
+    ezb_app_signal_type_t type = ezb_app_signal_get_type(signal);
     switch (type) {
-    case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
-        commission(ESP_ZB_BDB_MODE_INITIALIZATION);
+    case EZB_ZDO_SIGNAL_SKIP_STARTUP:
+        commission(EZB_BDB_MODE_INITIALIZATION);
         break;
-    case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
-    case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
-        if (err != ESP_OK) {
+    case EZB_BDB_SIGNAL_DEVICE_FIRST_START:
+    case EZB_BDB_SIGNAL_DEVICE_REBOOT: {
+        const ezb_bdb_signal_simple_params_t *params = ezb_app_signal_get_params(signal);
+        if (params->status != EZB_BDB_STATUS_SUCCESS) {
             mark_network_unready();
-            ESP_LOGW(TAG, "Startup failed: %s, retrying", esp_err_to_name(err));
-            esp_zb_scheduler_alarm(commission, ESP_ZB_BDB_MODE_INITIALIZATION, RETRY_MS);
-        } else if (esp_zb_bdb_is_factory_new()) {
+            ESP_LOGW(TAG, "Startup failed: 0x%x, retrying", params->status);
+            schedule_commission_retry(EZB_BDB_MODE_INITIALIZATION);
+        } else if (ezb_bdb_is_factory_new()) {
             mark_network_unready();
             ESP_LOGI(TAG, "Looking for a Zigbee network");
-            commission(ESP_ZB_BDB_MODE_NETWORK_STEERING);
+            commission(EZB_BDB_MODE_NETWORK_STEERING);
         } else {
             ESP_LOGI(TAG, "Restored Zigbee network");
             mark_network_ready();
             report_after_rejoin();
         }
         break;
-    case ESP_ZB_BDB_SIGNAL_STEERING:
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Joined Zigbee network on channel %u", esp_zb_get_current_channel());
+    }
+    case EZB_BDB_SIGNAL_STEERING: {
+        const ezb_bdb_signal_simple_params_t *params = ezb_app_signal_get_params(signal);
+        if (params->status == EZB_BDB_STATUS_SUCCESS) {
+            ESP_LOGI(TAG, "Joined Zigbee network on channel %u", ezb_nwk_get_current_channel());
             mark_network_ready();
         } else {
             mark_network_unready();
-            ESP_LOGW(TAG, "Join failed: %s, retrying", esp_err_to_name(err));
-            esp_zb_scheduler_alarm(commission, ESP_ZB_BDB_MODE_NETWORK_STEERING, RETRY_MS);
+            ESP_LOGW(TAG, "Join failed: 0x%x, retrying", params->status);
+            schedule_commission_retry(EZB_BDB_MODE_NETWORK_STEERING);
         }
-        break;
-    case ESP_ZB_BDB_SIGNAL_TC_REJOIN_DONE:
-        if (err == ESP_OK) {
-            mark_network_ready();
-            report_after_rejoin();
-        }
-        break;
-    default:
-        ESP_LOGD(TAG, "%s: %s", esp_zb_zdo_signal_to_string(type), esp_err_to_name(err));
         break;
     }
+    default:
+        ESP_LOGD(TAG, "%s", ezb_app_signal_to_string(type));
+        break;
+    }
+    return false;
 }
 
-static esp_zb_attribute_list_t *gauge_cluster(void)
+static ezb_zcl_cluster_desc_t gauge_cluster(void)
 {
+    // Keep the writable Zigbee value separate from the mode committed to NVS.
     static uint8_t contact_attr;
     contact_attr = mode;
-    esp_zb_attribute_list_t *attrs = esp_zb_zcl_attr_list_create(GAUGE_CLUSTER);
-    ESP_ERROR_CHECK(esp_zb_custom_cluster_add_custom_attr(
-        attrs, ATTR_WATER_LEVEL, ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM,
-        ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, &level));
-    ESP_ERROR_CHECK(esp_zb_custom_cluster_add_custom_attr(
-        attrs, ATTR_ALARM_CONTACTS, ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM,
-        ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &contact_attr));
-    ESP_ERROR_CHECK(esp_zb_custom_cluster_add_custom_attr(
-        attrs, ATTR_BATTERY_MV, ESP_ZB_ZCL_ATTR_TYPE_U16,
-        ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv));
-    return attrs;
-}
+    const ezb_zcl_custom_cluster_config_t config = {.cluster_id = GAUGE_CLUSTER};
+    ezb_zcl_cluster_desc_t cluster = ezb_zcl_custom_create_cluster_desc(&config, SERVER);
+    ESP_ERROR_CHECK(cluster ? ESP_OK : ESP_ERR_NO_MEM);
 
-static esp_zb_attribute_list_t *power_cluster(void)
-{
-    // Expose the standard BatteryVoltage to other coordinators as well.
-    esp_zb_attribute_list_t *attrs = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG);
-    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(
-        attrs, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
-        ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
-        &battery_decivolts));
-    return attrs;
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_custom_cluster_desc_add_attr(
+        cluster, ATTR_WATER_LEVEL, EZB_ZCL_ATTR_TYPE_ENUM8,
+        EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &level)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_custom_cluster_desc_add_attr(
+        cluster, ATTR_ALARM_CONTACTS, EZB_ZCL_ATTR_TYPE_ENUM8,
+        EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_WRITE, &contact_attr)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_custom_cluster_desc_add_attr(
+        cluster, ATTR_BATTERY_MV, EZB_ZCL_ATTR_TYPE_UINT16,
+        EZB_ZCL_ATTR_ACCESS_READ | EZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv)));
+    return cluster;
 }
 
 static void register_sensor(void)
 {
-    esp_zb_basic_cluster_cfg_t basic = {
-        .zcl_version = ESP_ZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE,
-        .power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_BATTERY,
+    const ezb_zcl_basic_cluster_server_config_t config = {
+        .zcl_version = EZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE,
+        .power_source = EZB_ZCL_BASIC_POWER_SOURCE_BATTERY,
     };
-    esp_zb_identify_cluster_cfg_t identify = {0};
-    esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
-    ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters, esp_zb_basic_cluster_create(&basic), SERVER));
-    ESP_ERROR_CHECK(esp_zb_cluster_list_add_power_config_cluster(clusters, power_cluster(), SERVER));
-    ESP_ERROR_CHECK(esp_zb_cluster_list_add_identify_cluster(clusters, esp_zb_identify_cluster_create(&identify), SERVER));
-    ESP_ERROR_CHECK(esp_zb_cluster_list_add_custom_cluster(clusters, gauge_cluster(), SERVER));
+    ezb_zcl_cluster_desc_t basic = ezb_zcl_basic_create_cluster_desc(&config, SERVER);
+    ezb_zcl_cluster_desc_t power = ezb_zcl_power_config_create_cluster_desc(NULL, SERVER);
+    ezb_zcl_cluster_desc_t identify = ezb_zcl_identify_create_cluster_desc(NULL, SERVER);
+    ESP_ERROR_CHECK(basic && power && identify ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_basic_cluster_desc_add_attr(
+        basic, EZB_ZCL_ATTR_BASIC_MANUFACTURER_NAME_ID, "\x05" "NeRay")));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_basic_cluster_desc_add_attr(
+        basic, EZB_ZCL_ATTR_BASIC_MODEL_IDENTIFIER_ID, "\x0c" "NeRay-LLG-C6")));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_power_config_cluster_desc_add_attr(
+        power, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &battery_decivolts)));
 
-    esp_zb_ep_list_t *endpoints = esp_zb_ep_list_create();
-    esp_zb_endpoint_config_t sensor = {
-        .endpoint = SENSOR_ENDPOINT,
-        .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID,
-        .app_device_id = ESP_ZB_HA_SIMPLE_SENSOR_DEVICE_ID,
+    const ezb_af_ep_config_t sensor = {
+        .ep_id = SENSOR_ENDPOINT,
+        .app_profile_id = EZB_AF_HA_PROFILE_ID,
+        .app_device_id = EZB_ZHA_SIMPLE_SENSOR_DEVICE_ID,
         .app_device_version = 2,
     };
-    ESP_ERROR_CHECK(esp_zb_ep_list_add_ep(endpoints, clusters, sensor));
-    zcl_basic_manufacturer_info_t info = {
-        .manufacturer_name = "\x05" "NeRay",
-        .model_identifier = "\x0c" "NeRay-LLG-C6",
-    };
-    ESP_ERROR_CHECK(esp_zcl_utility_add_ep_basic_manufacturer_info(endpoints, SENSOR_ENDPOINT, &info));
-    ESP_ERROR_CHECK(esp_zb_device_register(endpoints));
-    esp_zb_zcl_custom_cluster_handlers_t handlers = {
+    ezb_af_ep_desc_t endpoint = ezb_af_create_endpoint_desc(&sensor);
+    ezb_af_device_desc_t device = ezb_af_create_device_desc();
+    ESP_ERROR_CHECK(endpoint && device ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_endpoint_add_cluster_desc(endpoint, basic)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_endpoint_add_cluster_desc(endpoint, power)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_endpoint_add_cluster_desc(endpoint, identify)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_endpoint_add_cluster_desc(endpoint, gauge_cluster())));
+
+    static const ezb_zcl_custom_cluster_handlers_t handlers = {
         .cluster_id = GAUGE_CLUSTER,
         .cluster_role = SERVER,
         .check_value_cb = check_attribute,
         .write_attr_cb = on_attribute_write,
     };
-    ESP_ERROR_CHECK(esp_zb_zcl_custom_cluster_handlers_update(handlers));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_zcl_custom_cluster_handlers_register(&handlers)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_device_add_endpoint_desc(device, endpoint)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_af_device_desc_register(device)));
 }
 
 static void zigbee_task(void *arg)
 {
     init_user_interface();
     load_settings();
+    init_zigbee_storage();
     level = sample_water_level(mode);
     ESP_LOGI(TAG, "Water level: %s, alarm contact mode %u", level_names[level], mode);
     battery_mv = battery_read_mv();
     battery_decivolts = battery_zcl_voltage(battery_mv);
     log_battery();
 
-    esp_zb_cfg_t config = {
-        .esp_zb_role = ESP_ZB_DEVICE_TYPE_ED,
-        .nwk_cfg.zed_cfg = {.ed_timeout = ESP_ZB_ED_AGING_TIMEOUT_64MIN, .keep_alive = 3000},
+    const esp_zigbee_config_t config = {
+        .device_config = {
+            .device_type = EZB_NWK_DEVICE_TYPE_END_DEVICE,
+            .zed_config = {.ed_timeout = EZB_NWK_ED_TIMEOUT_64MIN, .keep_alive = 3000},
+        },
+        .platform_config = {
+            .storage_partition_name = ZIGBEE_STORAGE,
+            .radio_config.radio_mode = ESP_ZIGBEE_RADIO_MODE_NATIVE,
+        },
     };
-    esp_zb_init(&config);
+    ESP_ERROR_CHECK(esp_zigbee_init(&config));
     register_sensor();
-    ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK));
-    ESP_ERROR_CHECK(esp_zb_start(false));
-    esp_zb_scheduler_alarm(sample_contacts, 0, CONTACT_SAMPLE_MS);
-    esp_zb_scheduler_alarm(sample_battery, 0, BATTERY_INTERVAL_MS);
-    esp_zb_scheduler_alarm(sample_user_interface, 0, UI_SAMPLE_MS);
-    esp_zb_stack_main_loop();
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_app_signal_add_handler(zigbee_signal_handler)));
+    ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_bdb_set_primary_channel_set(EZB_RADIO_2P4GHZ_ALL_CHANNEL_MASK)));
+    ESP_ERROR_CHECK(esp_zigbee_start(false));
+
+    const esp_timer_create_args_t timer_config = {.callback = queue_sample, .name = "gauge_sample"};
+    ESP_ERROR_CHECK(esp_timer_create(&timer_config, &sample_timer));
+    last_contact_sample_ms = last_battery_sample_ms = millis();
+    ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
+    ESP_ERROR_CHECK(esp_zigbee_launch_mainloop());
+    ESP_ERROR_CHECK(esp_timer_delete(sample_timer));
+    vTaskDelete(NULL);
 }
 
 void zigbee_start(void)
 {
-    esp_zb_platform_config_t platform = {
-        .radio_config.radio_mode = ZB_RADIO_MODE_NATIVE,
-        .host_config.host_connection_mode = ZB_HOST_CONNECTION_MODE_NONE,
-    };
-    ESP_ERROR_CHECK(esp_zb_platform_config(&platform));
     BaseType_t created = xTaskCreate(zigbee_task, "Zigbee_main", 4096, NULL, 5, NULL);
     ESP_ERROR_CHECK(created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }

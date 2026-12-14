@@ -23,9 +23,9 @@ CONFIG_MBEDTLS_ECJPAKE_C=y
 # end of mbedTLS
 
 #
-# Zboss
+# Zigbee
 #
 CONFIG_ZB_ENABLED=y
 CONFIG_ZB_ZED=y
-# end of Zboss
+# end of Zigbee
 # end of Component config

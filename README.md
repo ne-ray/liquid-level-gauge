@@ -60,15 +60,16 @@ ls /dev/cu.usbmodem*
 esptool --chip esp32c6 --port /dev/cu.usbmodemXXXX write-flash 0x0 bootloader/bootloader.bin 0x8000 partition_table/partition-table.bin 0x10000 liquid-level-gauge.bin
 ```
 
-Команда записывает загрузчик, таблицу разделов и приложение. При обновлении этой же разметки она сохраняет NVS и раздел Zigbee. Полное стирание флеш-памяти удалит привязку к сети и выбранный режим контактов.
+Команда записывает загрузчик, таблицу разделов и приложение. При переходе с Zigbee SDK 1.x прошейте и таблицу разделов. При первом запуске прошивка попробует перенести привязку из старого раздела Zigbee в новый. Если перенос не удастся, включите Permit join в Zigbee2MQTT и подключите датчик заново. Полное стирание флеш-памяти удалит привязку и выбранный режим контактов.
 
 ### Сборка из исходников
 
-В активированном окружении ESP-IDF 5.5 выполните команды из корня проекта. Цель `esp32c6` уже задана в `sdkconfig`. В `dependencies.lock` закреплены esp-zigbee-lib 1.6.6 и esp-zboss-lib 1.6.4.
+Для сборки используются ESP-IDF 5.5.6, ESP Zigbee SDK 2.1.0 и Python 3.15. Цель `esp32c6` уже задана в `sdkconfig`. Установите ESP-IDF 5.5.6 через Espressif Installation Manager с Python 3.15 и выполните команды из корня проекта.
 
 ```sh
-idf.py build
-idf.py -p /dev/cu.usbmodemXXXX flash monitor
+. "$HOME/.espressif/tools/activate_idf_v5.5.6.sh"
+idf.py -B build/idf556 build
+idf.py -B build/idf556 -p /dev/cu.usbmodemXXXX flash monitor
 ```
 
 ## Проверка перемычками
