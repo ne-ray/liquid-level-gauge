@@ -1,7 +1,10 @@
 #include "zigbee.h"
 
 #include "battery.h"
+#include "boot_button.h"
+#include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_timer.h"
 #include "esp_zigbee_core.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -23,6 +26,19 @@
 #define SERVER ESP_ZB_ZCL_CLUSTER_SERVER_ROLE
 #define MODE_KEY "alarm_contacts"
 #define RETRY_MS 5000
+#define BOOT_GPIO CONFIG_BUTTON_ZIGBEE_CONNECT_PIN
+#define STATUS_LED_GPIO CONFIG_LED_GPIO
+#define UI_SAMPLE_MS 25U
+#define JOIN_BLINK_MS 500U
+#define RESET_BLINK_MS 100U
+#define JOIN_LED_MS 2000U
+
+_Static_assert(BOOT_GPIO != STATUS_LED_GPIO &&
+               BOOT_GPIO != CONFIG_CLOSURE_PIN_1 && BOOT_GPIO != CONFIG_CLOSURE_PIN_2 &&
+               BOOT_GPIO != CONFIG_BATTERY_ADC_GPIO &&
+               STATUS_LED_GPIO != CONFIG_CLOSURE_PIN_1 && STATUS_LED_GPIO != CONFIG_CLOSURE_PIN_2 &&
+               STATUS_LED_GPIO != CONFIG_BATTERY_ADC_GPIO,
+               "BOOT, LED, float switches and battery ADC require separate GPIOs");
 
 static const char *TAG = "water_gauge";
 static const char *const level_names[] = {
@@ -36,6 +52,57 @@ static uint8_t mode = ALARM_CLOSED_OPEN;
 static uint8_t level;
 static uint16_t battery_mv;
 static uint8_t battery_decivolts;
+static boot_button_t boot_button;
+static bool network_ready;
+static bool join_led_active;
+static uint32_t join_led_since_ms;
+
+static uint32_t millis(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void led_set(bool on)
+{
+    // XIAO ESP32-C6 user LED is active-low.
+    gpio_set_level(STATUS_LED_GPIO, on ? 0 : 1);
+}
+
+static void init_user_interface(void)
+{
+    const gpio_config_t button_config = {
+        .pin_bit_mask = 1ULL << BOOT_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    const gpio_config_t led_config = {
+        .pin_bit_mask = 1ULL << STATUS_LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&button_config));
+    ESP_ERROR_CHECK(gpio_config(&led_config));
+    led_set(false);
+}
+
+static void mark_network_ready(void)
+{
+    if (!network_ready) {
+        join_led_since_ms = millis();
+        join_led_active = true;
+    }
+    network_ready = true;
+}
+
+static void mark_network_unready(void)
+{
+    network_ready = false;
+    join_led_active = false;
+}
 
 static bool valid_mode(uint8_t value)
 {
@@ -104,13 +171,18 @@ static bool update_attribute(uint16_t cluster, uint16_t attr, void *value)
     return true;
 }
 
-static void sample_contacts(uint8_t unused)
+static void refresh_contacts(void)
 {
     uint8_t next = sample_water_level(mode);
     if (next != level && update_attribute(GAUGE_CLUSTER, ATTR_WATER_LEVEL, &next)) {
         level = next;
         ESP_LOGI(TAG, "Water level: %s", level_names[level]);
     }
+}
+
+static void sample_contacts(uint8_t unused)
+{
+    refresh_contacts();
     esp_zb_scheduler_alarm(sample_contacts, 0, CONTACT_SAMPLE_MS);
 }
 
@@ -123,7 +195,7 @@ static void log_battery(void)
     }
 }
 
-static void sample_battery(uint8_t unused)
+static void refresh_battery(void)
 {
     uint16_t mv = battery_read_mv();
     uint8_t decivolts = battery_zcl_voltage(mv);
@@ -135,6 +207,11 @@ static void sample_battery(uint8_t unused)
         update_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &decivolts)) {
         battery_decivolts = decivolts;
     }
+}
+
+static void sample_battery(uint8_t unused)
+{
+    refresh_battery();
     esp_zb_scheduler_alarm(sample_battery, 0, BATTERY_INTERVAL_MS);
 }
 
@@ -157,6 +234,47 @@ static void report_after_rejoin(void)
     report_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID);
 }
 
+// All Zigbee and sensor operations remain on the existing Zigbee task.
+// A manual report does not restart or duplicate either periodic sample alarm.
+static void sample_user_interface(uint8_t unused)
+{
+    uint32_t now = millis();
+    boot_action_t action = boot_button_sample(&boot_button, gpio_get_level(BOOT_GPIO) == 0, now);
+    if (action == BOOT_RESET_ZIGBEE) {
+        ESP_LOGI(TAG, "BOOT: resetting Zigbee network");
+        led_set(false);
+        // Clears only zb_storage and restarts. The water_gauge NVS settings stay intact.
+        // The button is already released and debounced, so GPIO9 is high at reboot.
+        esp_zb_factory_reset();
+        return;
+    }
+
+    bool joined = network_ready && esp_zb_bdb_dev_joined();
+    if (action == BOOT_REPORT) {
+        if (joined) {
+            ESP_LOGI(TAG, "BOOT: sending fresh water level and battery voltage");
+            refresh_contacts();
+            refresh_battery();
+            report_after_rejoin();
+        } else {
+            ESP_LOGI(TAG, "BOOT: not joined; automatic commissioning continues");
+        }
+    }
+
+    if (join_led_active && now - join_led_since_ms >= JOIN_LED_MS) {
+        join_led_active = false;
+    }
+    if (boot_button_reset_armed(&boot_button, now)) {
+        // Fast blink confirms that releasing BOOT will reset the network.
+        led_set((now / RESET_BLINK_MS) % 2U == 0U);
+    } else if (!joined) {
+        led_set((now / JOIN_BLINK_MS) % 2U == 0U);
+    } else {
+        led_set(join_led_active);
+    }
+    esp_zb_scheduler_alarm(sample_user_interface, 0, UI_SAMPLE_MS);
+}
+
 static void commission(uint8_t action)
 {
     esp_err_t err = esp_zb_bdb_start_top_level_commissioning(action);
@@ -177,26 +295,32 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal)
     case ESP_ZB_BDB_SIGNAL_DEVICE_FIRST_START:
     case ESP_ZB_BDB_SIGNAL_DEVICE_REBOOT:
         if (err != ESP_OK) {
+            mark_network_unready();
             ESP_LOGW(TAG, "Startup failed: %s, retrying", esp_err_to_name(err));
             esp_zb_scheduler_alarm(commission, ESP_ZB_BDB_MODE_INITIALIZATION, RETRY_MS);
         } else if (esp_zb_bdb_is_factory_new()) {
+            mark_network_unready();
             ESP_LOGI(TAG, "Looking for a Zigbee network");
             commission(ESP_ZB_BDB_MODE_NETWORK_STEERING);
         } else {
             ESP_LOGI(TAG, "Restored Zigbee network");
+            mark_network_ready();
             report_after_rejoin();
         }
         break;
     case ESP_ZB_BDB_SIGNAL_STEERING:
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "Joined Zigbee network on channel %u", esp_zb_get_current_channel());
+            mark_network_ready();
         } else {
+            mark_network_unready();
             ESP_LOGW(TAG, "Join failed: %s, retrying", esp_err_to_name(err));
             esp_zb_scheduler_alarm(commission, ESP_ZB_BDB_MODE_NETWORK_STEERING, RETRY_MS);
         }
         break;
     case ESP_ZB_BDB_SIGNAL_TC_REJOIN_DONE:
         if (err == ESP_OK) {
+            mark_network_ready();
             report_after_rejoin();
         }
         break;
@@ -272,6 +396,7 @@ static void register_sensor(void)
 
 static void zigbee_task(void *arg)
 {
+    init_user_interface();
     load_settings();
     level = sample_water_level(mode);
     ESP_LOGI(TAG, "Water level: %s, alarm contact mode %u", level_names[level], mode);
@@ -289,6 +414,7 @@ static void zigbee_task(void *arg)
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_scheduler_alarm(sample_contacts, 0, CONTACT_SAMPLE_MS);
     esp_zb_scheduler_alarm(sample_battery, 0, BATTERY_INTERVAL_MS);
+    esp_zb_scheduler_alarm(sample_user_interface, 0, UI_SAMPLE_MS);
     esp_zb_stack_main_loop();
 }
 
