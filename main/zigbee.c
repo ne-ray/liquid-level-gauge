@@ -39,6 +39,8 @@
 #define JOIN_BLINK_MS 500U
 #define RESET_BLINK_MS 100U
 #define JOIN_LED_MS 2000U
+#define REPORT_LED_DELAY_MS 100U
+#define REPORT_LED_MS 200U
 
 _Static_assert(BOOT_GPIO != STATUS_LED_GPIO &&
                BOOT_GPIO != CONFIG_CLOSURE_PIN_1 && BOOT_GPIO != CONFIG_CLOSURE_PIN_2 &&
@@ -69,8 +71,9 @@ static bool retry_pending;
 static bool mode_write_pending;
 static uint8_t requested_mode;
 static bool network_ready;
-static bool join_led_active;
-static uint32_t join_led_since_ms;
+static uint32_t led_pulse_since_ms;
+static uint32_t led_pulse_delay_ms;
+static uint32_t led_pulse_duration_ms;
 
 static uint32_t millis(void)
 {
@@ -108,8 +111,9 @@ static void mark_network_ready(void)
 {
     retry_pending = false;
     if (!network_ready) {
-        join_led_since_ms = millis();
-        join_led_active = true;
+        led_pulse_since_ms = millis();
+        led_pulse_delay_ms = 0;
+        led_pulse_duration_ms = JOIN_LED_MS;
     }
     network_ready = true;
 }
@@ -117,7 +121,7 @@ static void mark_network_ready(void)
 static void mark_network_unready(void)
 {
     network_ready = false;
-    join_led_active = false;
+    led_pulse_duration_ms = 0;
 }
 
 static bool valid_mode(uint8_t value)
@@ -293,13 +297,19 @@ static void sample_user_interface(uint32_t now)
             refresh_contacts();
             refresh_battery();
             report_after_rejoin();
+            // Separate the flash from any light already showing when BOOT was pressed.
+            now = millis();
+            led_pulse_since_ms = now;
+            led_pulse_delay_ms = REPORT_LED_DELAY_MS;
+            led_pulse_duration_ms = REPORT_LED_MS;
         } else {
             ESP_LOGI(TAG, "BOOT: not joined; automatic commissioning continues");
         }
     }
 
-    if (join_led_active && now - join_led_since_ms >= JOIN_LED_MS) {
-        join_led_active = false;
+    uint32_t pulse_elapsed_ms = now - led_pulse_since_ms;
+    if (pulse_elapsed_ms >= led_pulse_delay_ms + led_pulse_duration_ms) {
+        led_pulse_duration_ms = 0;
     }
     if (boot_button_reset_armed(&boot_button, now)) {
         // Fast blink confirms that releasing BOOT will reset the network.
@@ -307,7 +317,7 @@ static void sample_user_interface(uint32_t now)
     } else if (!joined) {
         led_set((now / JOIN_BLINK_MS) % 2U == 0U);
     } else {
-        led_set(join_led_active);
+        led_set(led_pulse_duration_ms > 0 && pulse_elapsed_ms >= led_pulse_delay_ms);
     }
 }
 
@@ -346,7 +356,7 @@ static void sample_device(void *unused)
     if (retry_pending && now - retry_since_ms >= RETRY_MS) {
         commission(retry_mode);
     }
-    sample_user_interface(now);
+    sample_user_interface(millis());
 
     // Rearm only after the Zigbee task processes the sample, keeping at most one queued.
     ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
