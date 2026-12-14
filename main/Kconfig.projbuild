@@ -39,9 +39,17 @@ menu "Liquid level gauge Configuration"
             Each input is sampled every 50 ms and filtered independently.
             Increase this interval if waves cause frequent transitions.
 
-    config POTENTIOMETER_PIN_1
-        int "Contact number 1 for meter potentiometer"
-        range ENV_GPIO_RANGE_MIN ENV_GPIO_OUT_RANGE_MAX
+    config BATTERY_ADC_GPIO
+        int "Battery voltage divider GPIO"
+        range 0 6
         default 2
+        help
+            Use D2 (GPIO2) on the XIAO ESP32C6 with a 1:2 voltage divider.
+            Connect only the midpoint of two equal resistors to this input.
+
+    config BATTERY_SAMPLE_INTERVAL_S
+        int "Battery voltage sampling interval (seconds)"
+        range 5 300
+        default 60
 
 endmenu

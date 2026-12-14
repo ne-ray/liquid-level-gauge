@@ -11,6 +11,3 @@ void init_closure_pins(void);
 bool lower_contact_closed(void);
 bool upper_contact_closed(void);
 water_level_t sample_water_level(alarm_contacts_t mode);
-
-void init_potentiometer(void);
-int get_potentiometer(void);

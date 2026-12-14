@@ -1,4 +1,4 @@
-import {deviceAddCustomCluster, enumLookup} from 'zigbee-herdsman-converters/lib/modernExtend';
+import {deviceAddCustomCluster, enumLookup, numeric} from 'zigbee-herdsman-converters/lib/modernExtend';
 
 const cluster = 'neRayWaterGauge';
 const enum8 = 0x30;
@@ -16,6 +16,7 @@ export default {
             attributes: {
                 waterLevel: {name: 'waterLevel', ID: 0, type: enum8, report: true},
                 alarmContacts: {name: 'alarmContacts', ID: 1, type: enum8, write: true, min: 1, max: 4},
+                batteryMv: {name: 'batteryMv', ID: 2, type: 0x21, report: true},
             },
             commands: {},
             commandsResponse: {},
@@ -37,6 +38,22 @@ export default {
             description: 'Contact states that trigger low and high alarms, lower switch first',
             access: 'ALL',
             entityCategory: 'config',
+        }),
+        numeric({
+            name: 'battery_voltage',
+            cluster,
+            attribute: 'batteryMv',
+            description: 'Battery terminal voltage measured through the divider',
+            unit: 'V',
+            access: 'STATE_GET',
+            entityCategory: 'diagnostic',
+            // Reportable change is in the device's native unit (mV).
+            reporting: {min: 0, max: 300, change: 20},
+            fzConvert: (model, msg) => {
+                const mv = msg.data.batteryMv;
+                if (mv === undefined) return;
+                return {battery_voltage: mv === 0xffff ? null : mv / 1000};
+            },
         }),
     ],
 };

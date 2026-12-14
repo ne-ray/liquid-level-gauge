@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="434" viewBox="0 0 960 434" role="img" aria-labelledby="title desc">
+  <title id="title">Подключение одного защищённого 18650 к XIAO ESP32C6</title>
+  <desc id="desc">Держатель питает контакты BAT+ и BAT−. Два резистора по 200 кОм включены последовательно между BAT+ и GND. Середина соединена с D2, конденсатор 100 нФ подключён между D2 и GND.</desc>
+  <rect width="960" height="434" rx="16" fill="#f7fafc"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#152d45">
+    <g font-weight="bold" font-size="21">
+      <text x="126" y="46" text-anchor="middle">Держатель</text>
+      <text x="470" y="46" text-anchor="middle">Делитель 1∶2</text>
+      <text x="834" y="46" text-anchor="middle">XIAO ESP32C6</text>
+    </g>
+    <g fill="#fff" stroke="#9eb3c5" stroke-width="2">
+      <rect x="34" y="72" width="184" height="308" rx="14"/>
+      <rect x="742" y="72" width="184" height="308" rx="14"/>
+    </g>
+    <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M218 101H742 M360 101V135" stroke="#c0362d"/>
+      <path d="M360 191V226H742 M360 226V261 M540 226V282" stroke="#087e79"/>
+      <path d="M218 351H742 M360 317V351 M540 296V351" stroke="#314961"/>
+      <g stroke="#152d45" fill="#fff" stroke-width="3">
+        <rect x="349" y="135" width="22" height="56"/>
+        <rect x="349" y="261" width="22" height="56"/>
+        <path d="M520 282H560 M520 296H560"/>
+      </g>
+    </g>
+    <g fill="#c0362d">
+      <circle cx="218" cy="101" r="6"/><circle cx="360" cy="101" r="6"/><circle cx="742" cy="101" r="6"/>
+    </g>
+    <g fill="#087e79">
+      <circle cx="360" cy="226" r="6"/><circle cx="540" cy="226" r="6"/><circle cx="742" cy="226" r="6"/>
+    </g>
+    <g fill="#314961">
+      <circle cx="218" cy="351" r="6"/><circle cx="360" cy="351" r="6"/><circle cx="540" cy="351" r="6"/><circle cx="742" cy="351" r="6"/>
+    </g>
+    <g font-size="21" font-weight="bold">
+      <text x="181" y="110" fill="#c0362d" font-size="30">+</text>
+      <text x="181" y="361" font-size="30">−</text>
+      <text x="765" y="108" fill="#c0362d">BAT+</text>
+      <text x="765" y="233" fill="#087e79">D2 / A2</text>
+      <text x="765" y="257" fill="#087e79" font-size="17">GPIO2</text>
+      <text x="765" y="358">BAT− / GND</text>
+      <text x="126" y="198" text-anchor="middle">1 × 18650</text>
+      <text x="126" y="227" text-anchor="middle" font-size="18">Li-ion с защитой</text>
+      <text x="126" y="255" text-anchor="middle" font-size="18">до 4,2 В</text>
+    </g>
+    <g font-size="18">
+      <text x="386" y="169">R1 · 200 кОм</text>
+      <text x="386" y="295">R2 · 200 кОм</text>
+      <text x="572" y="295">C1 · 100 нФ</text>
+      <text x="720" y="211" fill="#087e79" text-anchor="end" font-weight="bold">до 2,10 В</text>
+      <text x="480" y="414" text-anchor="middle" fill="#465f74">D2 подключается только к середине делителя. На схеме показаны электрические соединения.</text>
+    </g>
+  </g>
+</svg>

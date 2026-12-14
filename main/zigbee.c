@@ -1,11 +1,13 @@
 #include "zigbee.h"
 
+#include "battery.h"
 #include "esp_check.h"
 #include "esp_zigbee_core.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "level_gauge.h"
 #include "nvs.h"
+#include "zcl/esp_zigbee_zcl_power_config.h"
 #include "zcl_utility.h"
 
 #ifndef ZB_ED_ROLE
@@ -16,6 +18,8 @@
 #define GAUGE_CLUSTER 0xFC6A
 #define ATTR_WATER_LEVEL 0x0000
 #define ATTR_ALARM_CONTACTS 0x0001
+#define ATTR_BATTERY_MV 0x0002
+#define BATTERY_INTERVAL_MS (CONFIG_BATTERY_SAMPLE_INTERVAL_S * 1000U)
 #define SERVER ESP_ZB_ZCL_CLUSTER_SERVER_ROLE
 #define MODE_KEY "alarm_contacts"
 #define RETRY_MS 5000
@@ -30,6 +34,8 @@ static const char *const level_names[] = {
 static nvs_handle_t settings;
 static uint8_t mode = ALARM_CLOSED_OPEN;
 static uint8_t level;
+static uint16_t battery_mv;
+static uint8_t battery_decivolts;
 
 static bool valid_mode(uint8_t value)
 {
@@ -88,35 +94,67 @@ static void on_attribute_write(uint8_t endpoint, uint16_t attr_id, uint8_t *valu
     }
 }
 
+static bool update_attribute(uint16_t cluster, uint16_t attr, void *value)
+{
+    esp_zb_zcl_status_t status = esp_zb_zcl_set_attribute_val(SENSOR_ENDPOINT, cluster, SERVER, attr, value, false);
+    if (status != ESP_ZB_ZCL_STATUS_SUCCESS) {
+        ESP_LOGE(TAG, "Failed to update Zigbee attribute 0x%04x/0x%04x: 0x%x", cluster, attr, status);
+        return false;
+    }
+    return true;
+}
+
 static void sample_contacts(uint8_t unused)
 {
     uint8_t next = sample_water_level(mode);
-    if (next != level) {
-        // The stack reports this attribute to bound clients per Configure Reporting.
-        esp_zb_zcl_status_t status = esp_zb_zcl_set_attribute_val(
-            SENSOR_ENDPOINT, GAUGE_CLUSTER, SERVER,
-            ATTR_WATER_LEVEL, &next, false);
-        if (status == ESP_ZB_ZCL_STATUS_SUCCESS) {
-            level = next;
-            ESP_LOGI(TAG, "Water level: %s", level_names[level]);
-        } else {
-            ESP_LOGE(TAG, "Cannot update water level: 0x%x", status);
-        }
+    if (next != level && update_attribute(GAUGE_CLUSTER, ATTR_WATER_LEVEL, &next)) {
+        level = next;
+        ESP_LOGI(TAG, "Water level: %s", level_names[level]);
     }
     esp_zb_scheduler_alarm(sample_contacts, 0, CONTACT_SAMPLE_MS);
 }
 
-static void report_after_rejoin(void)
+static void log_battery(void)
 {
-    // A contact may have changed while the device was switched off.
+    if (battery_mv == BATTERY_MV_UNKNOWN) {
+        ESP_LOGW(TAG, "Battery voltage unavailable");
+    } else {
+        ESP_LOGI(TAG, "Battery voltage: %u mV", battery_mv);
+    }
+}
+
+static void sample_battery(uint8_t unused)
+{
+    uint16_t mv = battery_read_mv();
+    uint8_t decivolts = battery_zcl_voltage(mv);
+    if (mv != battery_mv && update_attribute(GAUGE_CLUSTER, ATTR_BATTERY_MV, &mv)) {
+        battery_mv = mv;
+        log_battery();
+    }
+    if (decivolts != battery_decivolts &&
+        update_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID, &decivolts)) {
+        battery_decivolts = decivolts;
+    }
+    esp_zb_scheduler_alarm(sample_battery, 0, BATTERY_INTERVAL_MS);
+}
+
+static void report_attribute(uint16_t cluster, uint16_t attr)
+{
     esp_zb_zcl_report_attr_cmd_t report = {
         .zcl_basic_cmd.src_endpoint = SENSOR_ENDPOINT,
         .address_mode = ESP_ZB_APS_ADDR_MODE_DST_ADDR_ENDP_NOT_PRESENT,
-        .clusterID = GAUGE_CLUSTER,
-        .attributeID = ATTR_WATER_LEVEL,
+        .clusterID = cluster,
+        .attributeID = attr,
         .direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI,
     };
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_zb_zcl_report_attr_cmd_req(&report));
+}
+
+static void report_after_rejoin(void)
+{
+    report_attribute(GAUGE_CLUSTER, ATTR_WATER_LEVEL);
+    report_attribute(GAUGE_CLUSTER, ATTR_BATTERY_MV);
+    report_attribute(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID);
 }
 
 static void commission(uint8_t action)
@@ -179,6 +217,20 @@ static esp_zb_attribute_list_t *gauge_cluster(void)
     ESP_ERROR_CHECK(esp_zb_custom_cluster_add_custom_attr(
         attrs, ATTR_ALARM_CONTACTS, ESP_ZB_ZCL_ATTR_TYPE_8BIT_ENUM,
         ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &contact_attr));
+    ESP_ERROR_CHECK(esp_zb_custom_cluster_add_custom_attr(
+        attrs, ATTR_BATTERY_MV, ESP_ZB_ZCL_ATTR_TYPE_U16,
+        ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, &battery_mv));
+    return attrs;
+}
+
+static esp_zb_attribute_list_t *power_cluster(void)
+{
+    // Expose the standard BatteryVoltage to other coordinators as well.
+    esp_zb_attribute_list_t *attrs = esp_zb_zcl_attr_list_create(ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG);
+    ESP_ERROR_CHECK(esp_zb_cluster_add_attr(
+        attrs, ESP_ZB_ZCL_CLUSTER_ID_POWER_CONFIG, ESP_ZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID,
+        ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING,
+        &battery_decivolts));
     return attrs;
 }
 
@@ -186,11 +238,12 @@ static void register_sensor(void)
 {
     esp_zb_basic_cluster_cfg_t basic = {
         .zcl_version = ESP_ZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE,
-        .power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_DC_SOURCE,
+        .power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_BATTERY,
     };
     esp_zb_identify_cluster_cfg_t identify = {0};
     esp_zb_cluster_list_t *clusters = esp_zb_zcl_cluster_list_create();
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_basic_cluster(clusters, esp_zb_basic_cluster_create(&basic), SERVER));
+    ESP_ERROR_CHECK(esp_zb_cluster_list_add_power_config_cluster(clusters, power_cluster(), SERVER));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_identify_cluster(clusters, esp_zb_identify_cluster_create(&identify), SERVER));
     ESP_ERROR_CHECK(esp_zb_cluster_list_add_custom_cluster(clusters, gauge_cluster(), SERVER));
 
@@ -199,7 +252,7 @@ static void register_sensor(void)
         .endpoint = SENSOR_ENDPOINT,
         .app_profile_id = ESP_ZB_AF_HA_PROFILE_ID,
         .app_device_id = ESP_ZB_HA_SIMPLE_SENSOR_DEVICE_ID,
-        .app_device_version = 1,
+        .app_device_version = 2,
     };
     ESP_ERROR_CHECK(esp_zb_ep_list_add_ep(endpoints, clusters, sensor));
     zcl_basic_manufacturer_info_t info = {
@@ -222,6 +275,9 @@ static void zigbee_task(void *arg)
     load_settings();
     level = sample_water_level(mode);
     ESP_LOGI(TAG, "Water level: %s, alarm contact mode %u", level_names[level], mode);
+    battery_mv = battery_read_mv();
+    battery_decivolts = battery_zcl_voltage(battery_mv);
+    log_battery();
 
     esp_zb_cfg_t config = {
         .esp_zb_role = ESP_ZB_DEVICE_TYPE_ED,
@@ -232,6 +288,7 @@ static void zigbee_task(void *arg)
     ESP_ERROR_CHECK(esp_zb_set_primary_network_channel_set(ESP_ZB_TRANSCEIVER_ALL_CHANNELS_MASK));
     ESP_ERROR_CHECK(esp_zb_start(false));
     esp_zb_scheduler_alarm(sample_contacts, 0, CONTACT_SAMPLE_MS);
+    esp_zb_scheduler_alarm(sample_battery, 0, BATTERY_INTERVAL_MS);
     esp_zb_stack_main_loop();
 }
 
