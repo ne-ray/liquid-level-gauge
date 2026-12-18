@@ -28,4 +28,10 @@ CONFIG_MBEDTLS_ECJPAKE_C=y
 CONFIG_ZB_ENABLED=y
 CONFIG_ZB_ZED=y
 # end of Zigbee
+
+# Automatic light sleep with USB logging available while connected to a host.
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_IEEE802154_SLEEP_ENABLE=y
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 # end of Component config

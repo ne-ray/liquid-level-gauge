@@ -2,8 +2,11 @@
 
 #include "battery.h"
 #include "boot_button.h"
+#include "sleep_schedule.h"
 #include "driver/gpio.h"
 #include "esp_check.h"
+#include "esp_pm.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_zigbee.h"
 #include "ezbee/platform/radio.h"
@@ -17,6 +20,7 @@
 #include "freertos/task.h"
 #include "level_gauge.h"
 #include "nvs_flash.h"
+#include <sys/param.h>
 
 #if !CONFIG_ZB_ZED
 #error Select Zigbee End Device in menuconfig
@@ -32,7 +36,6 @@
 #define ZIGBEE_STORAGE "zb_storage"
 #define MIGRATION_KEY "zb_migrated"
 #define MODE_KEY "alarm_contacts"
-#define RETRY_MS 5000
 #define BOOT_GPIO CONFIG_BUTTON_ZIGBEE_CONNECT_PIN
 #define STATUS_LED_GPIO CONFIG_LED_GPIO
 #define UI_SAMPLE_MS 25U
@@ -55,25 +58,29 @@ static const char *const level_names[] = {
     [WATER_HIGH] = "high", [WATER_FAULT] = "fault",
 };
 
-// Only the Zigbee task accesses these values.
+// After startup, shared state is accessed under the Zigbee stack lock.
 static nvs_handle_t settings;
 static uint8_t mode = ALARM_CLOSED_OPEN;
 static uint8_t level;
 static uint16_t battery_mv;
 static uint8_t battery_decivolts;
 static boot_button_t boot_button;
-static esp_timer_handle_t sample_timer;
-static uint32_t last_contact_sample_ms;
+static TaskHandle_t sample_task;
 static uint32_t last_battery_sample_ms;
 static ezb_bdb_comm_mode_mask_t retry_mode;
-static uint32_t retry_since_ms;
-static bool retry_pending;
+static retry_timer_t join_retry;
+static retry_timer_t level_retry;
+static uint8_t retry_level;
+static join_indicator_t join_indicator;
 static bool mode_write_pending;
 static uint8_t requested_mode;
 static bool network_ready;
 static uint32_t led_pulse_since_ms;
 static uint32_t led_pulse_delay_ms;
 static uint32_t led_pulse_duration_ms;
+
+static const gpio_num_t input_pins[] = {CLOSURE_PIN_1, CLOSURE_PIN_2, BOOT_GPIO};
+static gpio_int_type_t wake_levels[GPIO_NUM_MAX];
 
 static uint32_t millis(void)
 {
@@ -84,6 +91,39 @@ static void led_set(bool on)
 {
     // XIAO ESP32-C6 user LED is active-low.
     gpio_set_level(STATUS_LED_GPIO, on ? 0 : 1);
+}
+
+static void input_changed(void *arg)
+{
+    gpio_intr_disable((gpio_num_t)(intptr_t)arg);
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(sample_task, &woken);
+    if (woken) {
+        portYIELD_FROM_ISR();
+    }
+}
+
+static bool sample_input(gpio_num_t pin)
+{
+    bool low = gpio_get_level(pin) == 0;
+    gpio_int_type_t opposite = low ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL;
+    // On C6 every wakeup enable on an LP pin acquires a clock reference.
+    if (wake_levels[pin] != opposite) {
+        ESP_ERROR_CHECK(gpio_intr_disable(pin));
+        if (wake_levels[pin] != GPIO_INTR_DISABLE) {
+            ESP_ERROR_CHECK(gpio_wakeup_disable(pin));
+        }
+        ESP_ERROR_CHECK(gpio_wakeup_enable(pin, opposite));
+        wake_levels[pin] = opposite;
+    }
+    // The ISR may have masked the pin even if it bounced back to its old level.
+    ESP_ERROR_CHECK(gpio_intr_enable(pin));
+    return low;
+}
+
+static void request_sample(void)
+{
+    xTaskNotifyGive(sample_task);
 }
 
 static void init_user_interface(void)
@@ -104,24 +144,27 @@ static void init_user_interface(void)
     };
     ESP_ERROR_CHECK(gpio_config(&button_config));
     ESP_ERROR_CHECK(gpio_config(&led_config));
+    ESP_ERROR_CHECK(gpio_sleep_sel_dis(STATUS_LED_GPIO));
     led_set(false);
 }
 
 static void mark_network_ready(void)
 {
-    retry_pending = false;
+    join_retry = (retry_timer_t){0};
     if (!network_ready) {
         led_pulse_since_ms = millis();
         led_pulse_delay_ms = 0;
         led_pulse_duration_ms = JOIN_LED_MS;
     }
     network_ready = true;
+    request_sample();
 }
 
 static void mark_network_unready(void)
 {
     network_ready = false;
     led_pulse_duration_ms = 0;
+    request_sample();
 }
 
 static bool valid_mode(uint8_t value)
@@ -221,15 +264,27 @@ static void on_attribute_write(uint8_t endpoint, uint16_t attr_id, void *value, 
         manuf_code == EZB_ZCL_STD_MANUF_CODE && value && valid_mode(*(const uint8_t *)value)) {
         requested_mode = *(const uint8_t *)value;
         mode_write_pending = true;
+        request_sample();
     }
 }
 
-static void refresh_contacts(void)
+static void refresh_contacts(bool lower_closed, bool upper_closed)
 {
-    uint8_t next = sample_water_level(mode);
-    if (next != level && update_attribute(GAUGE_CLUSTER, ATTR_WATER_LEVEL, &next)) {
+    uint8_t next = sample_water_level(mode, lower_closed, upper_closed);
+    // Never hold a new alarm behind a failed write of an older level.
+    if (level_retry.pending && next != retry_level) {
+        level_retry = (retry_timer_t){0};
+    }
+    if (next == level || (level_retry.pending && retry_remaining_ms(&level_retry, millis()) > 0)) {
+        return;
+    }
+    if (update_attribute(GAUGE_CLUSTER, ATTR_WATER_LEVEL, &next)) {
+        level_retry = (retry_timer_t){0};
         level = next;
         ESP_LOGI(TAG, "Water level: %s", level_names[level]);
+    } else {
+        retry_level = next;
+        retry_schedule(&level_retry, millis(), LEVEL_RETRY_FIRST_MS, LEVEL_RETRY_MAX_MS);
     }
 }
 
@@ -277,11 +332,10 @@ static void report_after_rejoin(void)
     report_attribute(EZB_ZCL_CLUSTER_ID_POWER_CONFIG, EZB_ZCL_ATTR_POWER_CONFIG_BATTERY_VOLTAGE_ID);
 }
 
-// All Zigbee and sensor operations remain on the existing Zigbee task.
-// A manual report does not restart or duplicate either periodic sample alarm.
-static void sample_user_interface(uint32_t now)
+// Return the time until the next button or LED update is due.
+static uint32_t sample_user_interface(bool raw_pressed, uint32_t now)
 {
-    boot_action_t action = boot_button_sample(&boot_button, gpio_get_level(BOOT_GPIO) == 0, now);
+    boot_action_t action = boot_button_sample(&boot_button, raw_pressed, now);
     if (action == BOOT_RESET_ZIGBEE) {
         ESP_LOGI(TAG, "BOOT: resetting Zigbee network");
         led_set(false);
@@ -291,10 +345,10 @@ static void sample_user_interface(uint32_t now)
     }
 
     bool joined = network_ready && ezb_bdb_dev_joined();
+    bool blink_join = join_indicator_active(&join_indicator, joined, now);
     if (action == BOOT_REPORT) {
         if (joined) {
             ESP_LOGI(TAG, "BOOT: sending fresh water level and battery voltage");
-            refresh_contacts();
             refresh_battery();
             report_after_rejoin();
             // Separate the flash from any light already showing when BOOT was pressed.
@@ -311,26 +365,50 @@ static void sample_user_interface(uint32_t now)
     if (pulse_elapsed_ms >= led_pulse_delay_ms + led_pulse_duration_ms) {
         led_pulse_duration_ms = 0;
     }
+    uint32_t next_ms = UINT32_MAX;
+    if (boot_button.raw_pressed != boot_button.pressed) {
+        next_ms = UI_SAMPLE_MS;
+    }
     if (boot_button_reset_armed(&boot_button, now)) {
         // Fast blink confirms that releasing BOOT will reset the network.
         led_set((now / RESET_BLINK_MS) % 2U == 0U);
-    } else if (!joined) {
-        led_set((now / JOIN_BLINK_MS) % 2U == 0U);
-    } else {
-        led_set(led_pulse_duration_ms > 0 && pulse_elapsed_ms >= led_pulse_delay_ms);
+        return MIN(next_ms, RESET_BLINK_MS - now % RESET_BLINK_MS);
     }
+    if (boot_button.pressed && boot_button.raw_pressed) {
+        next_ms = BOOT_LONG_PRESS_MS - (now - boot_button.pressed_since_ms);
+    }
+    if (!joined) {
+        if (!blink_join) {
+            led_set(false);
+            return next_ms;
+        }
+        uint32_t elapsed = now - join_indicator.since_ms;
+        led_set((elapsed / JOIN_BLINK_MS) % 2U == 0U);
+        return MIN(next_ms, JOIN_BLINK_MS - elapsed % JOIN_BLINK_MS);
+    }
+    bool pulse_on = led_pulse_duration_ms > 0 && pulse_elapsed_ms >= led_pulse_delay_ms;
+    led_set(pulse_on);
+    if (led_pulse_duration_ms > 0) {
+        uint32_t edge_ms = led_pulse_delay_ms + (pulse_on ? led_pulse_duration_ms : 0);
+        next_ms = MIN(next_ms, edge_ms - pulse_elapsed_ms);
+    }
+    return next_ms;
 }
 
 static void schedule_commission_retry(ezb_bdb_comm_mode_mask_t action)
 {
+    if (join_retry.pending && retry_mode == action) {
+        return;
+    }
     retry_mode = action;
-    retry_since_ms = millis();
-    retry_pending = true;
+    retry_schedule(&join_retry, millis(), JOIN_RETRY_FIRST_MS, JOIN_RETRY_MAX_MS);
+    ESP_LOGI(TAG, "Next Zigbee attempt in %u s", (unsigned)(join_retry.delay_ms / 1000U));
+    request_sample();
 }
 
 static void commission(ezb_bdb_comm_mode_mask_t action)
 {
-    retry_pending = false;
+    join_retry.pending = false;
     ezb_err_t err = ezb_bdb_start_top_level_commissioning(action);
     if (err != EZB_ERR_NONE) {
         ESP_LOGW(TAG, "Commissioning failed: 0x%x, retrying", (unsigned)err);
@@ -338,34 +416,46 @@ static void commission(ezb_bdb_comm_mode_mask_t action)
     }
 }
 
-static void sample_device(void *unused)
+static uint32_t sample_device(void)
 {
+    bool lower_closed = sample_input(CLOSURE_PIN_1);
+    bool upper_closed = sample_input(CLOSURE_PIN_2);
     uint32_t now = millis();
     if (mode_write_pending) {
         mode_write_pending = false;
         apply_contact_mode(requested_mode);
     }
-    if (now - last_contact_sample_ms >= CONTACT_SAMPLE_MS) {
-        last_contact_sample_ms = now;
-        refresh_contacts();
-    }
+    refresh_contacts(lower_closed, upper_closed);
     if (now - last_battery_sample_ms >= BATTERY_INTERVAL_MS) {
         last_battery_sample_ms = now;
         refresh_battery();
     }
-    if (retry_pending && now - retry_since_ms >= RETRY_MS) {
+    if (retry_remaining_ms(&join_retry, now) == 0) {
         commission(retry_mode);
     }
-    sample_user_interface(millis());
-
-    // Rearm only after the Zigbee task processes the sample, keeping at most one queued.
-    ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
+    bool raw_pressed = sample_input(BOOT_GPIO);
+    uint32_t next_ms = sample_user_interface(raw_pressed, millis());
+    now = millis();
+    uint32_t battery_elapsed_ms = now - last_battery_sample_ms;
+    next_ms = MIN(next_ms, BATTERY_INTERVAL_MS - MIN(battery_elapsed_ms, BATTERY_INTERVAL_MS));
+    next_ms = MIN(next_ms, retry_remaining_ms(&join_retry, now));
+    next_ms = MIN(next_ms, retry_remaining_ms(&level_retry, now));
+    if (water_level_sample_pending()) {
+        next_ms = MIN(next_ms, CONTACT_SAMPLE_MS);
+    }
+    return next_ms;
 }
 
-static void queue_sample(void *unused)
+static void sample_loop(void *unused)
 {
-    if (esp_zigbee_task_queue_post(sample_device, NULL) != ESP_OK) {
-        ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
+    TickType_t wait_ticks = portMAX_DELAY;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, wait_ticks);
+        // The lock also serializes settings and timers with the Zigbee callbacks.
+        ESP_ERROR_CHECK(esp_zigbee_lock_acquire(portMAX_DELAY) ? ESP_OK : ESP_FAIL);
+        uint32_t next_ms = sample_device();
+        esp_zigbee_lock_release();
+        wait_ticks = MAX(1U, pdMS_TO_TICKS(next_ms));
     }
 }
 
@@ -406,6 +496,10 @@ static bool zigbee_signal_handler(const ezb_app_signal_t *signal)
         }
         break;
     }
+    case EZB_ZDO_SIGNAL_PARENT_LOST:
+    case EZB_ZDO_SIGNAL_LEAVE:
+        request_sample();
+        break;
     default:
         ESP_LOGD(TAG, "%s", ezb_app_signal_to_string(type));
         break;
@@ -481,7 +575,7 @@ static void zigbee_task(void *arg)
     init_user_interface();
     load_settings();
     init_zigbee_storage();
-    level = sample_water_level(mode);
+    level = sample_water_level(mode, lower_contact_closed(), upper_contact_closed());
     ESP_LOGI(TAG, "Water level: %s, alarm contact mode %u", level_names[level], mode);
     battery_mv = battery_read_mv();
     battery_decivolts = battery_zcl_voltage(battery_mv);
@@ -498,17 +592,40 @@ static void zigbee_task(void *arg)
         },
     };
     ESP_ERROR_CHECK(esp_zigbee_init(&config));
+    ezb_nwk_set_rx_on_when_idle(false);
     register_sensor();
     ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_app_signal_add_handler(zigbee_signal_handler)));
     ESP_ERROR_CHECK(esp_zigbee_err_to_esp(ezb_bdb_set_primary_channel_set(EZB_RADIO_2P4GHZ_ALL_CHANNEL_MASK)));
-    ESP_ERROR_CHECK(esp_zigbee_start(false));
 
-    const esp_timer_create_args_t timer_config = {.callback = queue_sample, .name = "gauge_sample"};
-    ESP_ERROR_CHECK(esp_timer_create(&timer_config, &sample_timer));
-    last_contact_sample_ms = last_battery_sample_ms = millis();
-    ESP_ERROR_CHECK(esp_timer_start_once(sample_timer, UI_SAMPLE_MS * 1000U));
+    BaseType_t created = xTaskCreate(sample_loop, "gauge_sample", 4096, NULL, 4, &sample_task);
+    ESP_ERROR_CHECK(created == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(gpio_install_isr_service(0));
+    for (size_t i = 0; i < sizeof(input_pins) / sizeof(input_pins[0]); ++i) {
+        gpio_num_t pin = input_pins[i];
+        ESP_ERROR_CHECK(gpio_isr_handler_add(pin, input_changed, (void *)(intptr_t)pin));
+    }
+    ESP_ERROR_CHECK(esp_sleep_enable_gpio_wakeup());
+    const esp_pm_config_t power = {
+        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+        .min_freq_mhz = 40,
+        .light_sleep_enable = true,
+    };
+    ESP_ERROR_CHECK(esp_pm_configure(&power));
+
+    ESP_ERROR_CHECK(esp_zigbee_start(false));
+    last_battery_sample_ms = millis();
+    request_sample();
     ESP_ERROR_CHECK(esp_zigbee_launch_mainloop());
-    ESP_ERROR_CHECK(esp_timer_delete(sample_timer));
+    for (size_t i = 0; i < sizeof(input_pins) / sizeof(input_pins[0]); ++i) {
+        gpio_num_t pin = input_pins[i];
+        ESP_ERROR_CHECK(gpio_isr_handler_remove(pin));
+        if (wake_levels[pin] != GPIO_INTR_DISABLE) {
+            ESP_ERROR_CHECK(gpio_wakeup_disable(pin));
+            wake_levels[pin] = GPIO_INTR_DISABLE;
+        }
+    }
+    gpio_uninstall_isr_service();
+    vTaskDelete(sample_task);
     vTaskDelete(NULL);
 }
 

@@ -18,15 +18,20 @@ bool upper_contact_closed(void)
     return gpio_get_level(CLOSURE_PIN_2) == 0;
 }
 
-water_level_t sample_water_level(alarm_contacts_t mode)
+water_level_t sample_water_level(alarm_contacts_t mode, bool lower_closed, bool upper_closed)
 {
     uint32_t now_ms = esp_timer_get_time() / 1000;
-    contact_sample(&lower, lower_contact_closed(), now_ms, CONFIG_CONTACT_DEBOUNCE_MS);
-    contact_sample(&upper, upper_contact_closed(), now_ms, CONFIG_CONTACT_DEBOUNCE_MS);
+    contact_sample(&lower, lower_closed, now_ms, CONFIG_CONTACT_DEBOUNCE_MS);
+    contact_sample(&upper, upper_closed, now_ms, CONFIG_CONTACT_DEBOUNCE_MS);
     if (!lower.ready || !upper.ready) {
         return WATER_FAULT;
     }
     return water_level(lower.closed, upper.closed, mode);
+}
+
+bool water_level_sample_pending(void)
+{
+    return !lower.ready || !upper.ready || lower.candidate != lower.closed || upper.candidate != upper.closed;
 }
 
 void init_closure_pins(void)
@@ -44,7 +49,7 @@ void init_closure_pins(void)
     // not block startup indefinitely.
     int64_t deadline = esp_timer_get_time() + (CONFIG_CONTACT_DEBOUNCE_MS + 500) * 1000;
     while (esp_timer_get_time() < deadline) {
-        sample_water_level(ALARM_CLOSED_OPEN);
+        sample_water_level(ALARM_CLOSED_OPEN, lower_contact_closed(), upper_contact_closed());
         if (lower.ready && upper.ready) {
             break;
         }
