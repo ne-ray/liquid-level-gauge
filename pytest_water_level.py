@@ -7,5 +7,6 @@ from pytest_embedded_idf.dut import IdfDut
 @pytest.mark.esp32c6
 @pytest.mark.generic
 def test_water_level_boot(dut: IdfDut) -> None:
-    """Check that the board reports its initial measurement before commissioning."""
-    dut.expect(rb'Water level: (low|normal|high|fault), alarm contact mode [1-4]', timeout=20)
+    """Each float must have a stable initial reading on the test fixture."""
+    for endpoint in (b"10", b"11"):
+        dut.expect(rb"Contact EP" + endpoint + rb": (closed|open)", timeout=20)

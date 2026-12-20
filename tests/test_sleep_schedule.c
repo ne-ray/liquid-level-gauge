@@ -25,9 +25,9 @@ static void check_retries(uint32_t first, uint32_t limit, const uint32_t *expect
 int main(void)
 {
     const uint32_t join[] = {5000, 10000, 20000, 40000, 80000, 160000, 300000, 300000};
-    const uint32_t level[] = {250, 500, 1000, 2000, 4000, 5000, 5000};
+    const uint32_t contact[] = {250, 500, 1000, 2000, 4000, 5000, 5000};
     check_retries(JOIN_RETRY_FIRST_MS, JOIN_RETRY_MAX_MS, join, sizeof(join) / sizeof(*join));
-    check_retries(LEVEL_RETRY_FIRST_MS, LEVEL_RETRY_MAX_MS, level, sizeof(level) / sizeof(*level));
+    check_retries(CONTACT_RETRY_FIRST_MS, CONTACT_RETRY_MAX_MS, contact, sizeof(contact) / sizeof(*contact));
 
     join_indicator_t led = {0};
     uint32_t start = UINT32_MAX - 500;

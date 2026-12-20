@@ -1,0 +1,24 @@
+# В configuration.yaml добавьте строку "template: !include tank.yaml".
+# Сверьте оба entity_id в разделе «Инструменты разработчика → Состояния».
+- variables:
+    lower_contact: binary_sensor.tank_binary_input_10
+    upper_contact: binary_sensor.tank_binary_input_11
+    # "on" — контакт замкнут на GND, "off" — разомкнут. Сохраните кавычки.
+    low_when: "on"    # Состояние нижнего поплавка при нехватке воды
+    high_when: "off"  # Состояние верхнего поплавка при избытке воды
+  sensor:
+    - name: "Уровень воды в баке"
+      default_entity_id: sensor.tank_water_level
+      unique_id: neray_llg_c6_tank_water_level
+      availability: >-
+        {{ low_when in ['on', 'off'] and high_when in ['on', 'off']
+           and states(lower_contact) in ['on', 'off']
+           and states(upper_contact) in ['on', 'off'] }}
+      state: >-
+        {% set low = is_state(lower_contact, low_when) %}
+        {% set high = is_state(upper_contact, high_when) %}
+        {% if low and high %}fault
+        {% elif low %}low
+        {% elif high %}high
+        {% else %}normal
+        {% endif %}

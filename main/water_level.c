@@ -13,18 +13,7 @@ void contact_sample(contact_filter_t *filter, bool closed, uint32_t now_ms, uint
     }
 }
 
-water_level_t water_level(bool lower_closed, bool upper_closed, alarm_contacts_t mode)
+bool contact_sample_pending(const contact_filter_t *filter)
 {
-    if (mode < ALARM_CLOSED_OPEN || mode > ALARM_OPEN_OPEN) {
-        return WATER_FAULT;
-    }
-    bool low = lower_closed == (mode == ALARM_CLOSED_OPEN || mode == ALARM_CLOSED_CLOSED);
-    bool high = upper_closed == (mode == ALARM_OPEN_CLOSED || mode == ALARM_CLOSED_CLOSED);
-    if (low && high) {
-        return WATER_FAULT;
-    }
-    if (low) {
-        return WATER_LOW;
-    }
-    return high ? WATER_HIGH : WATER_NORMAL;
+    return !filter->ready || filter->candidate != filter->closed;
 }
